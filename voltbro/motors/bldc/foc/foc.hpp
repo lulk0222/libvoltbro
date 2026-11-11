@@ -124,7 +124,7 @@ protected:
     }
 
     void apply_kalman();
-    void update_angle();
+    bool update_angle();
     virtual void update_shaft_angle();
 
     void set_windings_calibration(float current_angle);
@@ -343,7 +343,7 @@ public:
         return encoder.init();
     }
     void update() override;
-    virtual void update_sensors();
+    virtual bool update_sensors();
 };
 
 #endif

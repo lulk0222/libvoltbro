@@ -146,27 +146,16 @@ protected:
     int revolutions = 0;
     LowPassFilter speed_filter = LowPassFilter(0.1f);
 
-    uint32_t transmit_command(uint32_t TxData) {
+    bool transmit_command(uint32_t TxData) {
         spi_cs.reset();
-
-        uint32_t retval = 0;
-
-        LL_SPI_TransmitData16(spi->Instance, (uint16_t)( TxData >> 16 ));
-        while(!LL_SPI_IsActiveFlag_RXNE(spi->Instance));
-
-        retval = (uint32_t)LL_SPI_ReceiveData16(spi->Instance) << 16;
-
-        LL_SPI_TransmitData16(spi->Instance, (uint16_t)( TxData ));
-        while(!LL_SPI_IsActiveFlag_RXNE(spi->Instance));
-
-        retval += (uint32_t)LL_SPI_ReceiveData16(spi->Instance);
-
+        uint16_t ignored = 0;
+        const bool ok = spi_transmit_command_receive(static_cast<uint16_t>(TxData >> 16), ignored) &&
+                        spi_transmit_command_receive(static_cast<uint16_t>(TxData), ignored);
         spi_cs.set();
-
-        return retval;
+        return ok;
     }
 
-    void program() {
+    bool program() {
         InductiveSensor::State state;
         HAL_IMPORTANT(eeprom.read<InductiveSensor::State>(&state, state_location));
         if (state.type_id != InductiveSensor::State::TYPE_ID) {
@@ -176,7 +165,7 @@ protected:
         LL_GPIO_SetOutputPin(INDUCT_EN_GPIO_Port, INDUCT_EN_Pin);
 
         if (state.was_programmed) {
-            return;
+            return true;
         }
 
         //#pragma region ENCODER_PROGRAMMING
@@ -193,13 +182,12 @@ protected:
         constexpr uint32_t PWL_Y1_CMD = 4294917377;
         constexpr uint32_t WRITE_EEPROM_2_CMD = 14113;
 
-        transmit_command(SERV_MODE_CMD);
-        transmit_command(ENABLE_SPI_CMD);
-        transmit_command(WRITE_EEPROM_1_CMD);
+        if (!transmit_command(SERV_MODE_CMD) || !transmit_command(ENABLE_SPI_CMD) ||
+            !transmit_command(WRITE_EEPROM_1_CMD)) return false;
 
         HAL_Delay(100);
 
-        transmit_command(EXIT_SRV_MODE_CMD);
+        if (!transmit_command(EXIT_SRV_MODE_CMD)) return false;
 
         // reboot
         LL_GPIO_ResetOutputPin(INDUCT_EN_GPIO_Port, INDUCT_EN_Pin);
@@ -207,20 +195,19 @@ protected:
         LL_GPIO_SetOutputPin(INDUCT_EN_GPIO_Port, INDUCT_EN_Pin);
         HAL_Delay(20);
 
-        transmit_command(SERV_MODE_CMD);
-        transmit_command(PWL_Y0_CMD);
-        transmit_command(PWL_X1_CMD);
-        transmit_command(PWL_Y1_CMD);
-        transmit_command(WRITE_EEPROM_2_CMD);
+        if (!transmit_command(SERV_MODE_CMD) || !transmit_command(PWL_Y0_CMD) ||
+            !transmit_command(PWL_X1_CMD) || !transmit_command(PWL_Y1_CMD) ||
+            !transmit_command(WRITE_EEPROM_2_CMD)) return false;
 
         HAL_Delay(100);
 
-        transmit_command(EXIT_SRV_MODE_CMD);
+        if (!transmit_command(EXIT_SRV_MODE_CMD)) return false;
 
         //#pragma endregion
 
         state.was_programmed = true;
         HAL_IMPORTANT(eeprom.write<InductiveSensor::State>(&state, state_location));
+        return true;
     }
 
 public:
@@ -228,26 +215,29 @@ public:
         EEPROM& eeprom,
         uint16_t state_location,
         SPI_HandleTypeDef* hspi,
-        GpioPin spi_cs
+        GpioPin spi_cs,
+        void (*fault_callback)() = nullptr
     ):
-        SPIMixin(hspi),
+        SPIMixin(hspi, fault_callback),
         state_location(state_location),
         eeprom(eeprom),
         spi_cs(spi_cs)
         {}
 
-    void init() {
+    bool init() {
         if (has_started()) {
-            return;
+            return spi_healthy();
         }
         LL_SPI_Enable(spi->Instance);
-        program();
+        if (!program()) return false;
         is_started = true;
+        return true;
     }
 
     bool has_started() const {
         return is_started;
     }
+    bool healthy() const { return spi_healthy(); }
 
     FORCE_INLINE int get_revolutions() {
         return revolutions;
@@ -274,7 +264,13 @@ public:
             // Upper 16 bits
 
             uint16_t tx_upper = (uint16_t)(read_pos_cmd >> 16);
-            raw_value = spi_transmit_command_receive(tx_upper);
+            uint16_t received = 0;
+            if (!spi_transmit_command_receive(tx_upper, received)) {
+                spi_cs.set();
+                induct_comm_phase = false;
+                return;
+            }
+            raw_value = received;
             //HAL_SPI_TransmitReceive(hspi, (uint8_t*)&tx_upper, (uint8_t*)&raw_value, 1, 1000);
 
             float new_angle = TWO_PI * static_cast<float>(raw_value) / 65535.0f;
@@ -329,6 +325,7 @@ protected:
     STSPIN32G4& gate_driver;
     InductiveSensor& inductive_sensor;
     arm_atomic(uint32_t) bootstrap_charge_deadline_ms = 0;
+    volatile uint32_t stop_generation = 0;
 
     FORCE_INLINE bool is_bootstrap_charging(uint32_t now_ms) const {
         return static_cast<int32_t>(bootstrap_charge_deadline_ms - now_ms) > 0;
@@ -420,10 +417,10 @@ public:
 
         void update() override {
             if (!_is_on) {
-                FOC::update_sensors();
+                if (!FOC::update_sensors()) stop();
             } else if (is_bootstrap_charging(HAL_GetTick())) {
-                FOC::update_sensors();
-                force_bootstrap_charge();
+                if (!FOC::update_sensors()) stop();
+                else force_bootstrap_charge();
             } else {
                 FOC::update();
             }
@@ -435,6 +432,7 @@ public:
             EACH_N(iteration, inductive_update_counter, 9, {
                 inductive_sensor.update();
             })
+            if (!inductive_sensor.healthy()) stop();
             iteration += 1;
         }
 
@@ -458,7 +456,7 @@ public:
             inverter.start();
             result = encoder.init();
             if (result != HAL_OK) return result;
-            inductive_sensor.init();
+            if (!inductive_sensor.init()) return HAL_ERROR;
             update_thermal_protection();
 
             return result;
@@ -466,6 +464,7 @@ public:
 
         HAL_StatusTypeDef stop() override {
             CRITICAL_SECTION({
+                stop_generation = stop_generation + 1U;
                 __HAL_TIM_MOE_DISABLE_UNCONDITIONALLY(htim);
                 _is_on = false;
                 bus_current = 0.0f;
@@ -480,10 +479,26 @@ public:
             return HAL_OK;
         }
 
+        uint32_t get_stop_generation() const { return stop_generation; }
+
         HAL_StatusTypeDef start() override {
+            return start_guarded(stop_generation, nullptr);
+        }
+
+        HAL_StatusTypeDef start_guarded(uint32_t expected_generation, void (*before_enable)()) {
+            bool cancelled, already_on;
+            CRITICAL_SECTION({
+                cancelled = stop_generation != expected_generation;
+                already_on = _is_on;
+                if (!cancelled && !already_on) {
+                    (void)stop();
+                    expected_generation = stop_generation;
+                }
+            })
+            if (cancelled) return HAL_ERROR;
+            if (already_on) return HAL_OK;
             update_thermal_protection();
-            if (thermal_status != VBDriveStatus::NOMINAL) return HAL_ERROR;
-            (void)stop();
+            if (thermal_status != VBDriveStatus::NOMINAL || !encoder.healthy() || !inductive_sensor.healthy()) return HAL_ERROR;
             bootstrap_charge_deadline_ms = HAL_GetTick() + bootstrap_charge_time_ms;
 
             HAL_StatusTypeDef result = gate_driver.wake();
@@ -492,7 +507,15 @@ public:
                 return result;
             }
 
-            __HAL_TIM_MOE_ENABLE(htim);
+            bool sensors_ok;
+            CRITICAL_SECTION({
+                sensors_ok = encoder.healthy() && inductive_sensor.healthy() && stop_generation == expected_generation;
+                if (sensors_ok) {
+                    if (before_enable) before_enable();
+                    __HAL_TIM_MOE_ENABLE(htim);
+                }
+            })
+            if (!sensors_ok) return HAL_ERROR;
             force_bootstrap_charge();
 
             result = gate_driver.clear_faults();
@@ -503,7 +526,12 @@ public:
             }
 
             quit_stall();
-            _is_on = true;
+            CRITICAL_SECTION({
+                sensors_ok = encoder.healthy() && inductive_sensor.healthy() && stop_generation == expected_generation;
+                if (sensors_ok) _is_on = true;
+                else __HAL_TIM_MOE_DISABLE_UNCONDITIONALLY(htim);
+            })
+            if (!sensors_ok) return HAL_ERROR;
             return HAL_OK;
         }
 

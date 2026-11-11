@@ -46,31 +46,35 @@ private:
         return command;
     }
 
-    uint16_t read(bool recieve_immediate = false) {
+    bool read(uint16_t& result, bool recieve_immediate = false) {
         start_transaction();
-        uint16_t response = spi_transmit_command_receive(to_underlying(ASxxxxParams::READ_MESSAGE));
+        uint16_t response = 0;
+        const bool first_ok = spi_transmit_command_receive(to_underlying(ASxxxxParams::READ_MESSAGE), response);
         end_transaction();
+        if (!first_ok) return false;
 
         if (!recieve_immediate) {
             delay_cpu_cycles(to_underlying(ASxxxxParams::CS_DELAY_CYCLES));
 
             start_transaction();
-            response = spi_transmit_command_receive((uint16_t)ASxxxxParams::REG_NOP);
+            const bool second_ok = spi_transmit_command_receive((uint16_t)ASxxxxParams::REG_NOP, response);
             end_transaction();
+            if (!second_ok) return false;
         }
 
         last_error = (response & to_underlying(ASxxxxParams::ERROR_BIT));
 
         // Return the data, stripping the parity and error bits
-        return response & ~to_underlying(ASxxxxParams::CLEAR_ERROR_AND_PARITY);
+        result = response & ~to_underlying(ASxxxxParams::CLEAR_ERROR_AND_PARITY);
+        return true;
     }
 
-    encoder_data get_angle(bool recieve_immediate = true) {
-        uint16_t angle = read(recieve_immediate);
+    bool get_angle(encoder_data& angle, bool recieve_immediate = true) {
+        if (!read(angle, recieve_immediate)) return false;
         if (is_inverted) {
             angle = CPR - angle;
         }
-        return angle;
+        return true;
     }
 
 public:
@@ -79,10 +83,11 @@ public:
         SPI_HandleTypeDef* spi,
         encoder_data CPR,
         bool is_inverted = false,
-        encoder_data electric_offset = 0
+        encoder_data electric_offset = 0,
+        void (*fault_callback)() = nullptr
     ):
         GenericEncoder(CPR, is_inverted, false, electric_offset),
-        SPIMixin(spi),
+        SPIMixin(spi, fault_callback),
         spi_ss(std::move(spi_ss))
     {
         value = (encoder_data)-1;
@@ -92,14 +97,16 @@ public:
         // Warm up encoder
         for (size_t i = 0; i < 5; i++) {
             start_transaction();
-            spi_transmit_only(get_command(ASxxxxParams::REG_ANGLE));
+            const bool ok = spi_transmit_only(get_command(ASxxxxParams::REG_ANGLE));
             end_transaction();
+            if (!ok) return;
             delay_cpu_cycles(to_underlying(ASxxxxParams::CS_DELAY_CYCLES));
         }
     }
 
     void update_value() override {
-        encoder_data new_value = get_angle();
+        encoder_data new_value;
+        if (!get_angle(new_value)) return;
 
         if (value == (encoder_data)-1) {
             value = new_value;
@@ -127,8 +134,9 @@ public:
         }
         LL_SPI_Enable(spi->Instance);
         start_streaming();
-        return HAL_OK;
+        return spi_healthy() ? HAL_OK : HAL_ERROR;
     }
+    bool healthy() const override { return spi_healthy(); }
 };
 
 #endif

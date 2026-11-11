@@ -9,8 +9,9 @@
 
 #include "voltbro/math/transform.hpp"
 
-void FOC::update_angle() {
+bool FOC::update_angle() {
     encoder.update_value();
+    if (!encoder.healthy()) return false;
 
     #ifndef MONITOR
     encoder_data raw_value;
@@ -30,6 +31,7 @@ void FOC::update_angle() {
     }
 
     raw_rotor_angle = offset_value * (TWO_PI / (float)encoder.CPR);
+    return true;
 }
 
 /** Estimate rotor motion with a fixed-gain constant-acceleration observer.
@@ -95,16 +97,17 @@ void FOC::update_shaft_angle() {
     shaft_angle = rotor_angle_unwrapped / drive_info.common.gear_ratio;
 }
 
-void FOC::update_sensors() {
+bool FOC::update_sensors() {
     VB_PROFILE_DETAIL_BEGIN()
     inverter.update();
     VB_PROFILE_DETAIL_SPLIT(sensors_profile.inverter)
-    update_angle();
+    if (!update_angle()) return false;
     VB_PROFILE_DETAIL_SPLIT(sensors_profile.angle)
     apply_kalman();
     update_shaft_angle();
     VB_PROFILE_DETAIL_END(sensors_profile.kalman, t_start)
     VB_PROFILE_DETAIL_END(sensors_profile.total, start_total)
+    return true;
 }
 
 
@@ -160,7 +163,7 @@ float FOC::servo_torque() {
 void FOC::update() {
     ++control_tick;
     VB_PROFILE_DETAIL_BEGIN()
-    update_sensors();
+    if (!update_sensors()) { stop(); return; }
     VB_PROFILE_DETAIL_END(foc_profile.sensors, t_start)
 
     // calculate sin and cos of electrical angle with the help of CORDIC.

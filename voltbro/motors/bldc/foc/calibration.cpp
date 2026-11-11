@@ -96,7 +96,7 @@ public:
             delay -= interval;
             if (can_continue && !can_continue()) { stop(); return false; }
         }
-        for (int i = 0; i < 5; i++) update_angle();
+        for (int i = 0; i < 5; i++) if (!update_angle()) { stop(); return false; }
         return true;
     };
 

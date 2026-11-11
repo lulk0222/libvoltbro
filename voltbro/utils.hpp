@@ -65,7 +65,7 @@ static FORCE_INLINE int64_t subtract_64(uint64_t first, uint64_t second) {
         _counter = _value;                                   \
     }
 
-#define EPS 1e-10
+#define EPS 1e-10f
 
 inline uint32_t dac_value(double dac_voltage) {
     return floor(4095 * dac_voltage / 3.3);
