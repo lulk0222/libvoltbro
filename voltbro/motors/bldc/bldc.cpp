@@ -30,12 +30,18 @@ HAL_StatusTypeDef BLDCController::init() {
 }
 
 HAL_StatusTypeDef BLDCController::stop() {
+    // Always reset control to a neutral voltage target before disabling the bridge.
+    // This prevents stale POSITION/VELOCITY/TORQUE/UNIVERSAL set-points from being reused
+    // on the next enable cycle.
+    (void)set_voltage_point(0.0f);
     drive_info.en_pin.reset();
     _is_on = false;
     return HAL_OK;
 }
 
 HAL_StatusTypeDef BLDCController::start() {
+    // Start from a neutral control target to avoid immediate re-application of stale commands.
+    (void)set_voltage_point(0.0f);
     for (int i = 0; i < 3; i++) {
         drive_info.en_pin.reset();
         HAL_Delay(10);
@@ -49,6 +55,7 @@ HAL_StatusTypeDef BLDCController::start() {
 }
 
 HAL_StatusTypeDef BLDCController::set_state(bool state) {
+    if (state == _is_on) return HAL_OK;
     if (state) {
         return start();
     }
@@ -82,14 +89,14 @@ void BLDCController::detect_stall(double passed_time_abs) {
         // TODO: burst
         // if (drive->is_bursting) {
         if ((cur_time - stall_start_time) > drive_info.stall_timeout) {
-            drive_limits.current_limit = drive_info.stall_current;
+            drive_runtime_config.current_limit = std::min(drive_info.stall_current, drive_runtime_config.user_current_limit);
             // drive->is_bursting = false;
         }
     }
 }
 
 void BLDCController::quit_stall() {
-    drive_limits.current_limit = drive_limits.user_current_limit;
+    drive_runtime_config.current_limit = drive_runtime_config.user_current_limit;
     is_stalling = false;
 }
 

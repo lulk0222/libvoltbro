@@ -64,7 +64,14 @@ public:
 };
 
 // NOTE: caller has to GUARANTEE that calculations_buffer is AT LEAST (CALIBRATION_BUFF_SIZE + 1) * sizeof(int) bytes long
-void FOC::calibrate(CalibrationData& calibration_data, std::byte* additional_buffer, size_t buffer_size) {
+[[gnu::optimize("Os")]] bool FOC::calibrate(CalibrationData& calibration_data, std::byte* additional_buffer, size_t buffer_size,
+                    void (*progress)(int done, int total), bool (*can_continue)()) {
+    int completed = 0;
+    constexpr int total = 10;
+    auto stage_done = [&]() {
+        if (progress) progress(++completed, total);
+    };
+    (void)set_voltage_point(0.0f);
     volatile struct CalibrationStats {
         int soft_gaps_n = 0;
         int hard_gaps_n = 0;
@@ -79,24 +86,31 @@ void FOC::calibrate(CalibrationData& calibration_data, std::byte* additional_buf
         DQs[2] = 0;
         set_pwm();
      };
-    auto set_electric_angle = [this](float angle, uint32_t delay=20) {
+    // Check `can_continue` before each energized step and at most every 10 ms during its wait.
+    auto set_electric_angle = [this, can_continue](float angle, uint32_t delay=20) {
+        if (can_continue && !can_continue()) { stop(); return false; }
         set_windings_calibration(angle);
-        HAL_Delay(delay);
-        for (int i = 0; i < 5; i++) {
-            update_angle();
+        while (delay > 0) {
+            const uint32_t interval = std::min<uint32_t>(delay, 10U);
+            HAL_Delay(interval);
+            delay -= interval;
+            if (can_continue && !can_continue()) { stop(); return false; }
         }
+        for (int i = 0; i < 5; i++) if (!update_angle()) { stop(); return false; }
+        return true;
     };
 
     // Sanity check: quarter mechanical turn forward (open-loop)
     {
         const float elec_step = 0.5f;
-        const float end_angle = pi2 * (float)drive_info.common.ppairs * drive_info.common.gear_ratio / 4;
+        const float end_angle = TWO_PI * (float)drive_info.common.ppairs * drive_info.common.gear_ratio / 4;
         float ang = 0.0f;
         while (ang < end_angle) {
-            set_electric_angle(ang, 10);
+            if (!set_electric_angle(ang, 10)) return false;
             ang += elec_step;
         }
     }
+    stage_done();
 
 //#pragma region Electrical Offset
     const int ppairs = drive_info.common.ppairs;
@@ -117,40 +131,45 @@ void FOC::calibrate(CalibrationData& calibration_data, std::byte* additional_buf
         }
         return diff;
     };
-    auto return_to_zero = [this, &ppairs, &set_electric_angle, &get_circular_error]() {
+    auto return_to_zero = [this, &ppairs, &set_electric_angle, &get_circular_error, &zero_pwm]() {
         float angle = 0.0f;
-        set_electric_angle(angle, 100);
+        if (!set_electric_angle(angle, 100)) return false;
 
-        float step = ppairs * pi2 / 4000.0f;
-        if (raw_elec_angle < (encoder.CPR / 2.0f)) {
+        float step = ppairs * TWO_PI / 4000.0f;
+        if (raw_rotor_angle < (encoder.CPR / 2.0f)) {
             step = -step;
         }
+        int attempts = 0;
         while(abs(get_circular_error(encoder.get_value(), 0, encoder.CPR)) > (encoder.CPR / 1000)) {
+            if (++attempts > 8000) {
+                zero_pwm();
+                Error_Handler();
+            }
             angle += step;
-            set_electric_angle(angle, 5);
+            if (!set_electric_angle(angle, 5)) return false;
         }
-        set_electric_angle(0.0f, 100);
+        if (!set_electric_angle(0.0f, 100)) return false;
 
-        return raw_elec_angle;
+        return true;
     };
 
     const int ppair_step_counts = 50;
     const int encoder_steps_per_pair = encoder.CPR / ppairs;
-    const float ppair_step = pi2 / ppair_step_counts;
+    const float ppair_step = TWO_PI / ppair_step_counts;
     const int overshoot_steps = 4;
 
-    auto offset_calibration_pass = [&](int* offset_array, int offset) {
+    auto offset_calibration_pass = [&](int* offset_array, int offset) -> std::optional<int> {
         // Undershoot at the start to avoid hysteresis then roll forward a bit
         for (int j = 1; j < overshoot_steps; j++) {
-            set_electric_angle(0 - ppair_step * j);
+            if (!set_electric_angle(0 - ppair_step * j)) return std::nullopt;
         }
         for (int j = overshoot_steps; j >= 1; j--) {
-            set_electric_angle(0 - ppair_step * j);
+            if (!set_electric_angle(0 - ppair_step * j)) return std::nullopt;
         }
 
         for (int i = 0; i < ppairs; i++) {
-            const float local_zero_point = pi2 * i;
-            set_electric_angle(local_zero_point);
+            const float local_zero_point = TWO_PI * i;
+            if (!set_electric_angle(local_zero_point)) return std::nullopt;
 
             int expected_value = encoder_steps_per_pair * i;
             int current_value = int(encoder.get_value()) - offset;
@@ -158,21 +177,22 @@ void FOC::calibrate(CalibrationData& calibration_data, std::byte* additional_buf
             offset_array[i] = current_offset;
 
             for (int j = 0; j < ppair_step_counts; j++) {
-                set_electric_angle(local_zero_point + ppair_step * (j + 1));
+                if (!set_electric_angle(local_zero_point + ppair_step * (j + 1))) return std::nullopt;
             }
         }
+        stage_done();
 
         // Overshoot at the end to avoid hysteresis then roll back a bit
         for (int j = 1; j < overshoot_steps; j++) {
-            set_electric_angle(pi2 * ppairs + ppair_step * j);
+            if (!set_electric_angle(TWO_PI * ppairs + ppair_step * j)) return std::nullopt;
         }
         for (int j = overshoot_steps; j >= 1; j--) {
-            set_electric_angle(pi2 * ppairs + ppair_step * j);
+            if (!set_electric_angle(TWO_PI * ppairs + ppair_step * j)) return std::nullopt;
         }
 
         for (int i = ppairs - 1; i >= 0; i--) {
-            const float local_zero_point = pi2 * (i + 1);
-            set_electric_angle(local_zero_point);
+            const float local_zero_point = TWO_PI * (i + 1);
+            if (!set_electric_angle(local_zero_point)) return std::nullopt;
 
             int expected_value = encoder_steps_per_pair * (i + 1);
             int current_value = int(encoder.get_value()) - offset;
@@ -180,9 +200,10 @@ void FOC::calibrate(CalibrationData& calibration_data, std::byte* additional_buf
             offset_array[samples_count - i - 1] = current_offset;
 
             for (int j = 0; j < ppair_step_counts; j++) {
-                set_electric_angle(local_zero_point - ppair_step * (j + 1));
+                if (!set_electric_angle(local_zero_point - ppair_step * (j + 1))) return std::nullopt;
             }
         }
+        stage_done();
 
         int offset_sum = 0;
         for (auto& sample : offset_samples) {
@@ -191,8 +212,11 @@ void FOC::calibrate(CalibrationData& calibration_data, std::byte* additional_buf
         return offset_sum / samples_count;
     };
 
-    return_to_zero();
-    int average_offset = offset_calibration_pass(offset_samples, 0);
+    if (!return_to_zero()) return false;
+    stage_done();
+    const auto offset = offset_calibration_pass(offset_samples, 0);
+    if (!offset) return false;
+    const int average_offset = *offset;
     calibration_data.meas_elec_offset = average_offset;
 
 #ifdef MONITOR
@@ -200,8 +224,11 @@ void FOC::calibrate(CalibrationData& calibration_data, std::byte* additional_buf
 #else
     int verification_samples[samples_count] = {0};
 #endif
-    return_to_zero();
-    processing_stats.average_electric_discrepancy = offset_calibration_pass(verification_samples, average_offset);
+    if (!return_to_zero()) return false;
+    stage_done();
+    const auto discrepancy = offset_calibration_pass(verification_samples, average_offset);
+    if (!discrepancy) return false;
+    processing_stats.average_electric_discrepancy = *discrepancy;
     for (auto sample : verification_samples) {
         if (abs(sample) > (encoder_steps_per_pair / 10)) {
             zero_pwm();
@@ -210,7 +237,8 @@ void FOC::calibrate(CalibrationData& calibration_data, std::byte* additional_buf
     }
 //#pragma endregion
 
-    return_to_zero();
+    if (!return_to_zero()) return false;
+    stage_done();
 
 //#pragma region Curve Sampling
     #pragma GCC diagnostic push
@@ -241,12 +269,12 @@ void FOC::calibrate(CalibrationData& calibration_data, std::byte* additional_buf
         array->fill(SENTINEL_EMPTY);
     }
 
-    const float electrical_span = (float)ppairs * pi2;
+    const float electrical_span = (float)ppairs * TWO_PI;
     const float electric_angle_delta = electrical_span / (float)calibration_data.calibration_array.size();
-    float encoder_steps_in_electrical_radian = (float)encoder.CPR / (ppairs * pi2);
+    float encoder_steps_in_electrical_radian = (float)encoder.CPR / (ppairs * TWO_PI);
 
     auto sample_point = [&](std::array<int, CALIBRATION_BUFF_SIZE>* arr, float angle_target) {
-        set_electric_angle(angle_target, 5);
+        if (!set_electric_angle(angle_target, 5)) return false;
 
         int expected_value = (int)roundf(angle_target * encoder_steps_in_electrical_radian);
         int offset_encoder_value = static_cast<int>(encoder.get_value()) - average_offset;
@@ -263,33 +291,36 @@ void FOC::calibrate(CalibrationData& calibration_data, std::byte* additional_buf
         }
 
         (*arr)[idx] = get_circular_error(offset_encoder_value, expected_value, encoder.CPR);
+        return true;
     };
 
     // Undershoot at the start to avoid hysteresis then roll forward a bit
     for (int j = 1; j < overshoot_steps; j++) {
-        set_electric_angle(0 - ppair_step * j);
+        if (!set_electric_angle(0 - ppair_step * j)) return false;
     }
     for (int j = overshoot_steps; j >= 1; j--) {
-        set_electric_angle(0 - ppair_step * j);
+        if (!set_electric_angle(0 - ppair_step * j)) return false;
     }
     float electric_angle = 0;
     while (electric_angle < electrical_span) {
-        sample_point(fwd_calibration_array, electric_angle);
+        if (!sample_point(fwd_calibration_array, electric_angle)) return false;
         electric_angle += electric_angle_delta;
     }
+    stage_done();
 
     // Overshoot at the end to avoid hysteresis then roll back a bit
     for (int j = 1; j < overshoot_steps; j++) {
-        set_electric_angle(electrical_span + ppair_step * j);
+        if (!set_electric_angle(electrical_span + ppair_step * j)) return false;
     }
     for (int j = overshoot_steps; j >= 1; j--) {
-        set_electric_angle(electrical_span + ppair_step * j);
+        if (!set_electric_angle(electrical_span + ppair_step * j)) return false;
     }
     electric_angle = electrical_span;
     while (electric_angle > 0) {
-        sample_point(bwd_calibration_array, electric_angle);
+        if (!sample_point(bwd_calibration_array, electric_angle)) return false;
         electric_angle -= electric_angle_delta;
     }
+    stage_done();
 
     zero_pwm();
 
@@ -402,6 +433,8 @@ void FOC::calibrate(CalibrationData& calibration_data, std::byte* additional_buf
 
     memset(additional_buffer, 0, buffer_size);
     asm volatile("nop");  // debug breakpoint
+    if (can_continue && !can_continue()) { stop(); return false; }
+    return true;
 }
 
 #endif

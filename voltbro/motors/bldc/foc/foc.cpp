@@ -9,51 +9,9 @@
 
 #include "voltbro/math/transform.hpp"
 
-#ifdef FOC_PROFILE
-struct FOCProfile {
-    volatile uint32_t sensors = 0;
-    volatile uint32_t currents = 0;
-    volatile uint32_t outer_loop = 0;
-    volatile uint32_t pwm = 0;
-    volatile uint32_t total = 0;
-};
-static volatile FOCProfile foc_profile;
-
-struct SensorsProfile {
-    volatile uint32_t inverter = 0;
-    volatile uint32_t angle = 0;
-    volatile uint32_t kalman = 0;
-    volatile uint32_t total = 0;
-};
-static volatile SensorsProfile sensors_profile;
-
-struct KalmanProfile {
-    volatile uint32_t start = 0;
-    volatile uint32_t mid = 0;
-    volatile uint32_t end = 0;
-    volatile uint32_t total = 0;
-};
-static volatile KalmanProfile kalman_profile;
-#endif
-
-#if defined(MONITOR)
-volatile float I_D = 0;
-volatile float I_Q = 0;
-static float V_d, V_q;
-volatile float i_q_error, i_d_error;
-float d_response, q_response, i_q_set;
-volatile float control_error_glob = 0;
-volatile float controller_response_glob = 0;
-volatile float value_foc_p = 0;
-volatile float value_foc_v = 0;
-volatile float value_foc_p_kp = 0;
-volatile float value_foc_v_kp = 0;
-volatile float value_foc_t = 0;
-volatile encoder_data raw_value = 0;
-#endif
-
-void FOC::update_angle() {
+bool FOC::update_angle() {
     encoder.update_value();
+    if (!encoder.healthy()) return false;
 
     #ifndef MONITOR
     encoder_data raw_value;
@@ -72,126 +30,145 @@ void FOC::update_angle() {
         offset_value += encoder.CPR;
     }
 
-    raw_elec_angle = offset_value * (pi2 / (float)encoder.CPR);
+    raw_rotor_angle = offset_value * (TWO_PI / (float)encoder.CPR);
+    return true;
 }
 
+/** Estimate rotor motion with a fixed-gain constant-acceleration observer.
+ * State is posterior to the previous measurement. Predict to this sample,
+ * then correct with its shortest angular innovation. Gains g1/g2/g3 have
+ * units 1, 1/s, 1/s^2. expected_a is a known acceleration input; the state
+ * estimates its residual. T is the sampling period in seconds.
+ * Publish the current-sample prior, preserving the existing output convention;
+ * the correction contributes to the next prediction, not a future PWM horizon.
+ * Model reference: Bellini, Bifaretti, Costantini, "A digital speed filter for
+ * motion control drives with a low resolution position encoder", 2003.
+ */
 void FOC::apply_kalman() {
-#ifdef FOC_PROFILE
-    const uint32_t start_total = DWT->CYCCNT;
-    uint32_t t_start = DWT->CYCCNT;
-#endif
-    static float prev_angle = -pi2 - 2;
+    VB_PROFILE_DETAIL_BEGIN()
+    // Seed the absolute angle from the first sample; assume rest until motion is observed.
+    float predicted_angle = raw_rotor_angle; // Current-sample prior rotor angle, rad.
+    float predicted_velocity = 0.0f; // Current-sample prior rotor velocity, rad/s.
+    if (!filter_state.initialized) {
+        filter_state.rotor_angle = raw_rotor_angle;
+        filter_state.rotor_velocity = 0.0f;
+        filter_state.residual_acceleration = 0.0f;
+        filter_state.initialized = true;
+    } else {
+        // Predict from the previous posterior under constant total acceleration.
+        const float acceleration = filter_state.residual_acceleration + filters_config.expected_a;
+        predicted_angle = filter_state.rotor_angle + filter_state.rotor_velocity * T +
+                          acceleration * (T * T) / 2.0f;
+        predicted_velocity = filter_state.rotor_velocity + acceleration * T;
+        predicted_angle = mfmod(predicted_angle, TWO_PI);
+        if (predicted_angle < 0.0f) predicted_angle += TWO_PI;
 
-    if (prev_angle < (-pi2 - 1)) {
-        prev_angle = raw_elec_angle;
-        return;
+        // Update using this sample's prediction.
+        // The nearest angular branch assumes prediction error is less than pi radians.
+        float innovation = raw_rotor_angle - predicted_angle; // Wrapped angle residual, rad.
+        if (innovation < -PI_F) innovation += TWO_PI;
+        else if (innovation > PI_F) innovation -= TWO_PI;
+    VB_PROFILE_DETAIL_SPLIT(kalman_profile.start)
+        filter_state.rotor_angle = predicted_angle + filters_config.g1 * innovation;
+        filter_state.rotor_velocity = predicted_velocity + filters_config.g2 * innovation;
+        filter_state.residual_acceleration += filters_config.g3 * innovation;
     }
+    VB_PROFILE_DETAIL_SPLIT(kalman_profile.mid)
 
-    float travel = raw_elec_angle - prev_angle;
-    if (travel < -PI) {
-        travel += pi2;
-    } else if (travel > PI) {
-        travel -= pi2;
-    }
-#ifdef FOC_PROFILE
-    kalman_profile.start = DWT->CYCCNT - t_start;
-    t_start = DWT->CYCCNT;
-#endif
-
-//#pragma region KALMAN_PAPER
-    /*
-     * Source: "A digital speed filter for motion control drives
-     *          with a low resolution position encoder",
-     * AUTOMATIKA, 44(2003),
-     * A. Bellini, S. Bifaretti, S. Constantini
-     */
-    // TODO: get acceleration from inverter?
-    static float Th_hat = 0.0f; // Theta hat, rad
-    static float W_hat = 0.0f; // Omega hat, rad/s
-    static float E_hat = 0.0f; // Epsilon hat, rad/s^2
-
-    // (11)
-    float nTh = Th_hat + W_hat * T + (E_hat + filters_config.expected_a) * (T*T) / 2.0f;
-    float nW = W_hat + (E_hat + filters_config.expected_a) * T;
-    float nE = E_hat;
-
-    nTh = mfmod(nTh, pi2);
-    if( nTh < 0.0f ){
-        nTh += pi2;
-    }
-
-    // (19)
-    Th_hat = nTh + filters_config.g1 * travel;
-    W_hat = nW + filters_config.g2 * travel;
-    E_hat = nE + filters_config.g3 * travel;
-//#pragma endregion KALMAN_PAPER
-#ifdef FOC_PROFILE
-    kalman_profile.mid = DWT->CYCCNT - t_start;
-    t_start = DWT->CYCCNT;
-#endif
-
-    const float ab = pi2 / (float)drive_info.common.ppairs;
-    elec_angle = (float)drive_info.common.ppairs * mfmod(nTh, ab);
-    shaft_velocity = nW / drive_info.common.gear_ratio;
-
-    prev_angle = nTh;
-#ifdef FOC_PROFILE
-    kalman_profile.end = DWT->CYCCNT - t_start;
-    kalman_profile.total = DWT->CYCCNT - start_total;
-#endif
+    // Convert rotor mechanical radians to electrical phase and output-shaft velocity.
+    const float electrical_period = TWO_PI / static_cast<float>(drive_info.common.ppairs);
+    elec_angle = drive_info.common.ppairs * mfmod(predicted_angle, electrical_period);
+    shaft_velocity = predicted_velocity / drive_info.common.gear_ratio;
+    VB_PROFILE_DETAIL_END(kalman_profile.end, t_start)
+    VB_PROFILE_DETAIL_END(kalman_profile.total, start_total)
 }
 
 void FOC::update_shaft_angle() {
-    static float prev_elec_angle = elec_angle;
-    static int32_t elec_turns = 0;
-    float filtered_travel = elec_angle - prev_elec_angle;
-    prev_elec_angle = elec_angle;
-    if (filtered_travel < -PI) {
-        elec_turns += 1;
-    } else if (filtered_travel > PI) {
-        elec_turns -= 1;
+    static float prev_rotor_angle = raw_rotor_angle;
+    static int32_t rotor_turns = 0;
+    float travel = raw_rotor_angle - prev_rotor_angle;
+    prev_rotor_angle = raw_rotor_angle;
+    if (travel < -PI_F) {
+        rotor_turns += 1;
+    } else if (travel > PI_F) {
+        rotor_turns -= 1;
     }
-    float elec_unwrapped = (float)elec_turns * pi2 + elec_angle;
-    shaft_angle = elec_unwrapped / ( (float)drive_info.common.ppairs * drive_info.common.gear_ratio );
+    float rotor_angle_unwrapped = (float)rotor_turns * TWO_PI + raw_rotor_angle;
+    shaft_angle = rotor_angle_unwrapped / drive_info.common.gear_ratio;
 }
 
-void FOC::update_sensors() {
-#ifdef FOC_PROFILE
-    const uint32_t start_total = DWT->CYCCNT;
-    uint32_t t_start = DWT->CYCCNT;
-#endif
+bool FOC::update_sensors() {
+    VB_PROFILE_DETAIL_BEGIN()
     inverter.update();
-#ifdef FOC_PROFILE
-    sensors_profile.inverter = DWT->CYCCNT - t_start;
-    t_start = DWT->CYCCNT;
-#endif
-    update_angle();
-#ifdef FOC_PROFILE
-    sensors_profile.angle = DWT->CYCCNT - t_start;
-    t_start = DWT->CYCCNT;
-#endif
+    VB_PROFILE_DETAIL_SPLIT(sensors_profile.inverter)
+    if (!update_angle()) return false;
+    VB_PROFILE_DETAIL_SPLIT(sensors_profile.angle)
     apply_kalman();
     update_shaft_angle();
-#ifdef FOC_PROFILE
-    sensors_profile.kalman = DWT->CYCCNT - t_start;
-    sensors_profile.total = DWT->CYCCNT - start_total;
-#endif
+    VB_PROFILE_DETAIL_END(sensors_profile.kalman, t_start)
+    VB_PROFILE_DETAIL_END(sensors_profile.total, start_total)
+    return true;
 }
 
 
+/** Compute output-shaft torque using position PID or velocity PI with clamping anti-windup. */
+float FOC::servo_torque() {
+    VB_PROFILE_COUNT(servo_schedule_profile.calls)
+    const bool position = point_type == SetPointType::POSITION;
+    auto& regulator = position ? servo_pos_reg : servo_vel_reg;
+    if (servo_traj_generator) {
+        if (servo_reference_ticks == 0) {
+            VB_PROFILE_BEGIN(reference_start)
+            VB_PROFILE_COUNT(servo_schedule_profile.references)
+            auto& generator = get_trajectory(*servo_traj_generator);
+            if (servo_reference_initialize) {
+                generator.on_activate({get_angle(), get_velocity()});
+            }
+            target = generator.step(8 * T);
+            servo_reference_epoch = control_tick + 8U;
+            VB_PROFILE_REFERENCE_TRACE(generator.get_state(), get_angle(), get_velocity(), control_tick)
+            servo_reference_initialize = false;
+            servo_reference_ticks = 8;
+            VB_PROFILE_END(servo_schedule_profile.reference_max, reference_start)
+        }
+        --servo_reference_ticks;
+    }
+    const bool update_integral = ++servo_integral_ticks == 5;
+    if (update_integral) servo_integral_ticks = 0;
+    const float error = target - (position ? get_angle() : get_velocity());
+
+    // Respect both torque limits and the current actually available, including stall derating.
+    float limit = std::min(drive_info.max_torque,
+        std::min(drive_info.max_current, MAX_BOARD_CURRENT) * drive_info.torque_const);
+    // All bounds use output-shaft torque; torque_const includes transmission effects.
+    if (is_symmetric_limit_set(drive_runtime_config.user_torque_limit)) {
+        limit = std::min(limit, drive_runtime_config.user_torque_limit);
+    }
+    if (is_symmetric_limit_set(drive_runtime_config.user_current_limit)) {
+        limit = std::min(limit, drive_runtime_config.user_current_limit * drive_info.torque_const);
+    }
+    if (is_symmetric_limit_set(drive_runtime_config.current_limit)) {
+        limit = std::min(limit, drive_runtime_config.current_limit * drive_info.torque_const);
+    }
+
+    // D acts on measured velocity, so a position-target step has no derivative kick.
+    VB_PROFILE_BEGIN(integral_start)
+    const float response = regulator.regulation_with_derivative(error, T, -limit, limit,
+                                                 position ? -get_velocity() : 0.0f, update_integral);
+    VB_PROFILE_RECORD_IF(update_integral, servo_schedule_profile.integrals,
+                           servo_schedule_profile.integral_max, integral_start)
+    return response;
+}
+
 void FOC::update() {
-#ifdef FOC_PROFILE
-    const uint32_t start_total = DWT->CYCCNT;
-    uint32_t t_start = DWT->CYCCNT;
-#endif
-    update_sensors();
-#ifdef FOC_PROFILE
-    foc_profile.sensors = DWT->CYCCNT - t_start;
-#endif
+    ++control_tick;
+    VB_PROFILE_DETAIL_BEGIN()
+    if (!update_sensors()) { stop(); return; }
+    VB_PROFILE_DETAIL_END(foc_profile.sensors, t_start)
 
     // calculate sin and cos of electrical angle with the help of CORDIC.
     // convert electrical angle from float to q31. electrical theta should be [-pi, pi]
-    int32_t ElecTheta_q31 = (int32_t)((elec_angle / PI - 1.0f) * 2147483648.0f);
+    int32_t ElecTheta_q31 = (int32_t)((elec_angle / PI_F - 1.0f) * 2147483648.0f);
     // load angle value into CORDIC. Input value is in PIs!
     LL_CORDIC_WriteData(CORDIC, ElecTheta_q31);
 
@@ -213,9 +190,7 @@ void FOC::update() {
     float V_d, V_q;
     static float I_D = 0;
     #endif
-    #ifdef FOC_PROFILE
-    t_start = DWT->CYCCNT;
-    #endif
+    VB_PROFILE_DETAIL_START()
     // LPF for motor current
     float tempD, tempQ;
     // dq0 transform on currents
@@ -225,14 +200,16 @@ void FOC::update() {
 
     I_D = I_D - (filters_config.I_lpf_coefficient * diff_D);
     I_Q = I_Q - (filters_config.I_lpf_coefficient * diff_Q);
-    #ifdef FOC_PROFILE
-    foc_profile.currents = DWT->CYCCNT - t_start;
-    #endif
+    VB_PROFILE_DETAIL_END(foc_profile.currents, t_start)
 
-    const float gear_ratio_f = static_cast<float>(drive_info.common.gear_ratio);
     const float busV = inverter.get_busV();
+    // Reconstruct supply current from the applied, clipped PWM of the sampled interval.
+    const float sampled_bus_current = busV > 0.0f
+        ? (DQs[0] * inverter.get_A() + DQs[1] * inverter.get_B() + DQs[2] * inverter.get_C()) /
+            static_cast<float>(full_pwm + 1)
+        : 0.0f;
 
-    shaft_torque = I_Q * drive_info.torque_const * gear_ratio_f;
+    shaft_torque = I_Q * drive_info.torque_const;
 
     if (point_type == SetPointType::VOLTAGE) {
         V_d = 0;
@@ -248,9 +225,7 @@ void FOC::update() {
         V_d = std::clamp(d_response, -busV, busV);
 
         i_q_set = 0.0f;
-        #ifdef FOC_PROFILE
-        t_start = DWT->CYCCNT;
-        #endif
+    VB_PROFILE_DETAIL_START()
         if (point_type == SetPointType::UNIVERSAL) {
             #ifdef MONITOR
             value_foc_p = foc_target.angle;
@@ -259,61 +234,49 @@ void FOC::update() {
             value_foc_v_kp = foc_target.velocity_kp;
             value_foc_t = foc_target.torque;
             #endif
-            i_q_set = 1.0f / drive_info.torque_const * (
-                get_direction_multiplier() * (
-                    foc_target.angle_kp * (foc_target.angle - get_angle()) +
-                    foc_target.velocity_kp * (foc_target.velocity - get_velocity())
-                ) +
-                (foc_target.torque / gear_ratio_f)
+            i_q_set = get_direction_multiplier() / drive_info.torque_const * (
+                foc_target.angle_kp * (foc_target.angle - get_angle()) +
+                foc_target.velocity_kp * (foc_target.velocity - get_velocity()) +
+                foc_target.torque
             );
         }
         else if (point_type == SetPointType::TORQUE) {
-            i_q_set = target / drive_info.torque_const / gear_ratio_f;
+            i_q_set = target / drive_info.torque_const;
         }
         else {
-            float control_error = 0;
-            if (point_type == SetPointType::POSITION) {
-                control_error = target - get_angle();
-            }
-            else if (point_type == SetPointType::VELOCITY) {
-                control_error = target - get_velocity();
-            }
-            float controller_response = control_reg.regulation(control_error, T, false);
+            const float controller_response = servo_torque();
             #ifdef MONITOR
-            control_error_glob = control_error;
+            control_error_glob = target - (point_type == SetPointType::POSITION ? get_angle() : get_velocity());
             controller_response_glob = controller_response;
             #endif
-            i_q_set = controller_response * get_direction_multiplier();
+            i_q_set = controller_response * get_direction_multiplier() / drive_info.torque_const;
         }
 
-        const float abs_max_current_from_torque = (drive_info.max_torque / drive_info.torque_const / gear_ratio_f);
+        const float abs_max_current_from_torque =
+            std::min(drive_info.max_torque, get_effective_torque_limit()) / drive_info.torque_const;
         if (fabs(i_q_set) > fabs(abs_max_current_from_torque)) {
             i_q_set = copysign(abs_max_current_from_torque, i_q_set);
         }
         if (
-            drive_limits.current_limit > 0.0f &&
-            (fabs(i_q_set) > fabs(drive_limits.current_limit))
+            drive_runtime_config.current_limit > 0.0f &&
+            (fabs(i_q_set) > fabs(drive_runtime_config.current_limit))
         ) {
-            i_q_set = copysign(drive_limits.current_limit, i_q_set);
+            i_q_set = copysign(drive_runtime_config.current_limit, i_q_set);
         }
-        // absolute limit on currents defined by the hardware safe operation region
-        if (fabs(i_q_set) > 30.0f) {
-            i_q_set = copysign(30.0f, i_q_set);
+        // Board and rated limits remain upper bounds independently of runtime derating.
+        const float max_current = std::min(drive_info.max_current, MAX_BOARD_CURRENT);
+        if (fabs(i_q_set) > max_current) {
+            i_q_set = copysign(max_current, i_q_set);
         }
 
         i_q_error = i_q_set - I_Q;
         q_response = q_reg.regulation(i_q_error, T, busV);
         V_q = q_response;
-        #ifdef FOC_PROFILE
-        foc_profile.outer_loop = DWT->CYCCNT - t_start;
-        #endif
+    VB_PROFILE_DETAIL_END(foc_profile.outer_loop, t_start)
     }
 
     limit_norm(&V_d, &V_q, busV);
-
-    #ifdef FOC_PROFILE
-    t_start = DWT->CYCCNT;
-    #endif
+    VB_PROFILE_DETAIL_START()
     float v_u = 0, v_v = 0, v_w = 0;
     float dtc_u = 0, dtc_v = 0, dtc_w = 0;
 
@@ -327,13 +290,12 @@ void FOC::update() {
     DQs[2] = (uint16_t)(float(full_pwm + 1) * dtc_w);
 
     set_pwm();
-    #ifdef FOC_PROFILE
-    foc_profile.pwm = DWT->CYCCNT - t_start;
-    #endif
-
-#ifdef FOC_PROFILE
-    foc_profile.total = DWT->CYCCNT - start_total;
-#endif
+    // Filter the signed estimate; negative values indicate regeneration.
+    bus_current = busV > 0.0f
+        ? bus_current + filters_config.I_lpf_coefficient * (sampled_bus_current - bus_current)
+        : 0.0f;
+    VB_PROFILE_DETAIL_END(foc_profile.pwm, t_start)
+    VB_PROFILE_DETAIL_END(foc_profile.total, start_total)
 }
 
 

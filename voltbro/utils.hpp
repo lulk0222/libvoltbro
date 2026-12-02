@@ -1,6 +1,7 @@
 #pragma once
 
 #include <utility>
+#include "voltbro/math/consts.h"
 
 #ifdef ARM_MATH_CM4
 #ifdef __cplusplus
@@ -25,7 +26,7 @@ typedef uint16_t encoder_data;
 typedef uint32_t millis;
 typedef uint64_t micros;
 
-#define pi2 6.28318530718f
+#define pi2 TWO_PI
 
 #define FORCE_INLINE __attribute__((always_inline)) inline
 #define arm_atomic(T) alignas(T) T
@@ -35,12 +36,14 @@ static FORCE_INLINE int64_t subtract_64(uint64_t first, uint64_t second) {
     return (first > second) ? (int64_t)abs_diff : -(int64_t)abs_diff;
 }
 
-#if defined(STM32G)
+#if defined(STM32G4) || defined(STM32_G)
 #define CRITICAL_SECTION(code_blk)          \
+    {                                       \
     uint32_t primask_bit = __get_PRIMASK(); \
     __disable_irq();                        \
     code_blk                                \
-    __set_PRIMASK(primask_bit);
+    __set_PRIMASK(primask_bit);             \
+    }
 
 // TODO: add optional warning message?
 #define HAL_IMPORTANT(command) \
@@ -62,7 +65,7 @@ static FORCE_INLINE int64_t subtract_64(uint64_t first, uint64_t second) {
         _counter = _value;                                   \
     }
 
-#define EPS 1e-10
+#define EPS 1e-10f
 
 inline uint32_t dac_value(double dac_voltage) {
     return floor(4095 * dac_voltage / 3.3);
@@ -79,7 +82,7 @@ inline bool is_close(float x, float y, float tolerance) {
 template <class T>
 class ReservedObject {
 private:
-    unsigned char buffer[sizeof(T)];
+    alignas(T) unsigned char buffer[sizeof(T)];
     T* obj;
 public:
     template <class... Args>

@@ -39,6 +39,7 @@ public:
         return HAL_OK;
     }
     virtual void update_value() {}
+    virtual bool healthy() const { return true; }
 
     virtual FORCE_INLINE encoder_data get_value() const {
         return value;
