@@ -326,6 +326,7 @@ protected:
     InductiveSensor& inductive_sensor;
     arm_atomic(uint32_t) bootstrap_charge_deadline_ms = 0;
     volatile uint32_t stop_generation = 0;
+    bool startup_holding = false;
 
     FORCE_INLINE bool is_bootstrap_charging(uint32_t now_ms) const {
         return static_cast<int32_t>(bootstrap_charge_deadline_ms - now_ms) > 0;
@@ -464,6 +465,7 @@ public:
 
         HAL_StatusTypeDef stop() override {
             CRITICAL_SECTION({
+                startup_holding = false;
                 stop_generation = stop_generation + 1U;
                 __HAL_TIM_MOE_DISABLE_UNCONDITIONALLY(htim);
                 _is_on = false;
@@ -480,12 +482,26 @@ public:
         }
 
         uint32_t get_stop_generation() const { return stop_generation; }
+        bool in_startup_band(float q) const {
+            const float lo=drive_runtime_config.user_position_lower_limit, hi=drive_runtime_config.user_position_upper_limit;
+            return std::isfinite(q) && std::isfinite(lo) && std::isfinite(hi) && lo<hi &&
+                q>=lo-0.05235987756f && q<=hi+0.05235987756f;
+        }
+        bool startup_hold_current() const { return _is_on && startup_holding; }
+        bool startup_servo(uint8_t type,float value,bool indexed,uint8_t index) {
+            if(type==7) return startup_hold_current() && !indexed && value==0.f && in_startup_band(get_angle());
+            const bool release_zero=type==TORQUE_DIRECT && value==0.f;
+            if(startup_holding && !release_zero && (type!=POSITION_DIRECT || !in_startup_band(get_angle()))) return false;
+            if(!set_servo_command(type,value,indexed,index)) return false;
+            startup_holding=false;
+            return true;
+        }
 
         HAL_StatusTypeDef start() override {
             return start_guarded(stop_generation, nullptr);
         }
 
-        HAL_StatusTypeDef start_guarded(uint32_t expected_generation, void (*before_enable)()) {
+        HAL_StatusTypeDef start_guarded(uint32_t expected_generation, void (*before_enable)(), bool capture=false) {
             bool cancelled, already_on;
             CRITICAL_SECTION({
                 cancelled = stop_generation != expected_generation;
@@ -496,7 +512,8 @@ public:
                 }
             })
             if (cancelled) return HAL_ERROR;
-            if (already_on) return HAL_OK;
+            if (already_on) return !capture || startup_hold_current() ? HAL_OK : HAL_ERROR;
+            if(capture && !in_startup_band(get_angle())) return HAL_ERROR;
             update_thermal_protection();
             if (thermal_status != VBDriveStatus::NOMINAL || !encoder.healthy() || !inductive_sensor.healthy()) return HAL_ERROR;
             bootstrap_charge_deadline_ms = HAL_GetTick() + bootstrap_charge_time_ms;
@@ -528,7 +545,17 @@ public:
             quit_stall();
             CRITICAL_SECTION({
                 sensors_ok = encoder.healthy() && inductive_sensor.healthy() && stop_generation == expected_generation;
-                if (sensors_ok) _is_on = true;
+                const float local = capture ? get_angle() : 0.f;
+                sensors_ok = sensors_ok && (!capture || in_startup_band(local));
+                if (sensors_ok) {
+                    if(capture) {
+                        reset_control();
+                        point_type=SetPointType::POSITION;
+                        target=local;
+                        startup_holding=true;
+                    }
+                    _is_on = true;
+                }
                 else __HAL_TIM_MOE_DISABLE_UNCONDITIONALLY(htim);
             })
             if (!sensors_ok) return HAL_ERROR;
