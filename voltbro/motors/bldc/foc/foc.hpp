@@ -299,6 +299,11 @@ public:
                              servo_schedule_profile.plan_max, plan_start)
         CRITICAL_SECTION({
             if (point_type != controller_type) reset_control();
+            else if (previous && previous->type == POSITION_VELOCITY) {
+                // Legacy position modes must not commit samples collected under the paired I limits.
+                servo_pos_reg.discard_pending_integral();
+                servo_integral_ticks = 0;
+            }
             if (changed_mode) servo_reference_ticks = 0;
             if (next) {
                 get_trajectory(*next).on_update(

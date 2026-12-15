@@ -65,13 +65,17 @@ public:
         return integral_error;
     }
 
-    FORCE_INLINE void set_integral_error(float new_integral) {
+    FORCE_INLINE void discard_pending_integral() {
         pending_integral_error = 0.0f;
+    }
+
+    FORCE_INLINE void set_integral_error(float new_integral) {
+        discard_pending_integral();
         integral_error = std::clamp(new_integral, -config.integral_error_lim, config.integral_error_lim);
     }
 
     FORCE_INLINE void update_config(float kp, float ki, float kd) {
-        pending_integral_error = 0.0f;
+        discard_pending_integral();
         config.kp = kp;
         config.ki = ki;
         config.kd = kd;
@@ -126,7 +130,7 @@ public:
     }
 
     void update_config(PIDConfig&& new_config) {
-        pending_integral_error = 0.0f;
+        discard_pending_integral();
         config = std::move(new_config);
     }
     /** PID using an externally supplied error derivative and dynamic output bounds.
