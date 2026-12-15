@@ -133,6 +133,15 @@ public:
         discard_pending_integral();
         config = std::move(new_config);
     }
+
+    // A tighter live limit also constrains retained I between position samples.
+    float hold_with_limit(float limit) {
+        const float integral = config.ki * integral_error;
+        if (integral > limit || integral < -limit) integral_error = std::clamp(integral, -limit, limit) / config.ki;
+        signal = std::clamp(signal, -limit, limit);
+        return signal;
+    }
+
     /** PID using an externally supplied error derivative and dynamic output bounds.
      * Uses kp, ki and kd; multiplier, tolerance and configured I/output limits are unused.
      * Dynamic bounds limit both I and output; i_limit further bounds I alone,

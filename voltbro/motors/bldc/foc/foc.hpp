@@ -80,7 +80,7 @@ protected:
     uint32_t control_tick = 0;
     uint32_t servo_reference_epoch = 0; // FOC tick represented by the current generator state, including its horizon.
     uint8_t servo_reference_ticks = 0;
-    uint8_t servo_integral_ticks = 0;
+    uint8_t servo_integral_ticks = 0; // Position: intervals to this sample (0 on entry); velocity: pending ticks.
     bool servo_reference_initialize = false;
     float raw_rotor_angle = 0; // Calibrated mechanical rotor angle, rad in [0, 2*pi).
     struct FilterState {
@@ -299,9 +299,8 @@ public:
                              servo_schedule_profile.plan_max, plan_start)
         CRITICAL_SECTION({
             if (point_type != controller_type) reset_control();
-            else if (previous && previous->type == POSITION_VELOCITY) {
-                // Legacy position modes must not commit samples collected under the paired I limits.
-                servo_pos_reg.discard_pending_integral();
+            else if (changed_mode && controller_type == SetPointType::POSITION) {
+                // Sample the new position mode immediately, retaining only committed I.
                 servo_integral_ticks = 0;
             }
             if (changed_mode) servo_reference_ticks = 0;

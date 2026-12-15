@@ -133,11 +133,6 @@ float FOC::servo_torque() {
         }
         --servo_reference_ticks;
     }
-    constexpr unsigned integral_period = 5;
-    const bool update_integral = ++servo_integral_ticks == integral_period;
-    if (update_integral) servo_integral_ticks = 0;
-    const float error = target - (position ? get_angle() : get_velocity());
-
     // Respect both torque limits and the current actually available, including stall derating.
     float limit = std::min(drive_info.max_torque,
         std::min(drive_info.max_current, MAX_BOARD_CURRENT) * drive_info.torque_const);
@@ -154,14 +149,31 @@ float FOC::servo_torque() {
 
     // Drop stale velocity before the CAN watchdog disables the bridge. Never differentiate q.
     const bool paired = position && servo_command && servo_command->type == POSITION_VELOCITY;
-    if (paired && (control_tick - servo_reference_epoch) * T >= .010f) servo_command->velocity = 0;
+    constexpr unsigned period = 5;
+    float dt = T;
+    bool update_integral = true;
+    if (position) {
+        const bool expired = paired && servo_command->velocity != 0.f &&
+                             (control_tick - servo_reference_epoch) * T >= .010f;
+        if (expired) servo_command->velocity = 0;
+        if (!expired && servo_integral_ticks && servo_integral_ticks < period) {
+            ++servo_integral_ticks;
+            return regulator.hold_with_limit(limit);
+        }
+        dt = servo_integral_ticks * T; // No elapsed interval on entry; expiry may shorten a period.
+        servo_integral_ticks = 1;
+    } else {
+        update_integral = ++servo_integral_ticks == period;
+        if (update_integral) servo_integral_ticks = 0;
+    }
+    const float error = target - (position ? get_angle() : get_velocity());
     const float derivative = position ? (paired ? servo_command->velocity : 0.f) - get_velocity() : 0.f;
     constexpr float i_limit = 1.f; // Nm at output
     constexpr float i_rate = 10.f; // Nm/s at output
     VB_PROFILE_BEGIN(integral_start)
-    const float response = regulator.regulation_with_derivative(error, T, -limit, limit,
+    const float response = regulator.regulation_with_derivative(error, dt, -limit, limit,
         derivative, update_integral, paired ? i_limit : INFINITY,
-        paired ? i_rate * integral_period * T : INFINITY);
+        paired ? i_rate * dt : INFINITY);
     VB_PROFILE_RECORD_IF(update_integral, servo_schedule_profile.integrals,
                            servo_schedule_profile.integral_max, integral_start)
     return response;
