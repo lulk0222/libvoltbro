@@ -10,7 +10,7 @@
 enum ServoControlType : uint8_t {
         VELOCITY_DIRECT = 0, VELOCITY_RAMP = 1, TORQUE_DIRECT = 2,
         POSITION_DIRECT = 3, POSITION_FILTER = 4, POSITION_POLY = 5,
-        VOLTAGE_DIRECT = 6
+        VOLTAGE_DIRECT = 6, POSITION_VELOCITY = 0x80
     };
 
 struct ServoInputConfig {
@@ -27,6 +27,7 @@ struct ServoCommand {
     float value;
     bool has_index;
     uint8_t index;
+    float velocity = 0; // Output rad/s; zero for legacy commands.
 };
 
 using ServoTrajectoryStorage = std::variant<FilterTrajectory, PolyTrajectory, RampTrajectory>;

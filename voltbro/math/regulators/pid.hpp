@@ -131,11 +131,13 @@ public:
     }
     /** PID using an externally supplied error derivative and dynamic output bounds.
      * Uses kp, ki and kd; multiplier, tolerance and configured I/output limits are unused.
-     * lower_limit/upper_limit bound both the I contribution and the final output.
+     * Dynamic bounds limit both I and output; i_limit further bounds I alone,
+     * max_i_step bounds its change per commit (excluding live limit tightening).
      * Every call accumulates error * dt; update_integral commits it with conditional
      * anti-windup. Ki == 0 clears I; tighter bounds also constrain retained I between commits.
      */
-    float regulation_with_derivative(float error, float dt, float lower_limit, float upper_limit, float derivative, bool update_integral = true) {
+    float regulation_with_derivative(float error, float dt, float lower_limit, float upper_limit, float derivative,
+                                     bool update_integral = true, float i_limit = INFINITY, float max_i_step = INFINITY) {
         const float pd = config.kp * error + config.kd * derivative;
         float integral = 0.0f;
         if (config.ki == 0.0f) {
@@ -143,11 +145,13 @@ public:
         } else {
             pending_integral_error += error * dt;
             const float unbounded_integral = config.ki * integral_error;
-            integral = std::clamp(unbounded_integral, lower_limit, upper_limit);
+            const float i_min = std::max(lower_limit, -i_limit);
+            const float i_max = std::min(upper_limit, i_limit);
+            integral = std::clamp(unbounded_integral, i_min, i_max);
             if (update_integral) {
-                const float increment = config.ki * pending_integral_error;
+                const float increment = std::clamp(config.ki * pending_integral_error, -max_i_step, max_i_step);
                 pending_integral_error = 0.0f;
-                const float candidate = std::clamp(integral + increment, lower_limit, upper_limit);
+                const float candidate = std::clamp(integral + increment, i_min, i_max);
                 const float raw = pd + candidate;
                 // Block integration into saturation, but allow unwinding while saturated.
                 if ((raw <= upper_limit || increment < 0.0f) && (raw >= lower_limit || increment > 0.0f)) {

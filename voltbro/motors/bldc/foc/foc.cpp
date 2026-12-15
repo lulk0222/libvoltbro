@@ -133,7 +133,8 @@ float FOC::servo_torque() {
         }
         --servo_reference_ticks;
     }
-    const bool update_integral = ++servo_integral_ticks == 5;
+    constexpr unsigned integral_period = 5;
+    const bool update_integral = ++servo_integral_ticks == integral_period;
     if (update_integral) servo_integral_ticks = 0;
     const float error = target - (position ? get_angle() : get_velocity());
 
@@ -151,10 +152,16 @@ float FOC::servo_torque() {
         limit = std::min(limit, drive_runtime_config.current_limit * drive_info.torque_const);
     }
 
-    // D acts on measured velocity, so a position-target step has no derivative kick.
+    // Drop stale velocity before the CAN watchdog disables the bridge. Never differentiate q.
+    const bool paired = position && servo_command && servo_command->type == POSITION_VELOCITY;
+    if (paired && (control_tick - servo_reference_epoch) * T >= .010f) servo_command->velocity = 0;
+    const float derivative = position ? (paired ? servo_command->velocity : 0.f) - get_velocity() : 0.f;
+    constexpr float i_limit = 1.f; // Nm at output
+    constexpr float i_rate = 10.f; // Nm/s at output
     VB_PROFILE_BEGIN(integral_start)
     const float response = regulator.regulation_with_derivative(error, T, -limit, limit,
-                                                 position ? -get_velocity() : 0.0f, update_integral);
+        derivative, update_integral, paired ? i_limit : INFINITY,
+        paired ? i_rate * integral_period * T : INFINITY);
     VB_PROFILE_RECORD_IF(update_integral, servo_schedule_profile.integrals,
                            servo_schedule_profile.integral_max, integral_start)
     return response;

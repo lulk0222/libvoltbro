@@ -240,6 +240,22 @@ public:
     /** Snapshot state/time, prepare outside the critical section, then publish for the next reference tick. */
     [[gnu::noinline, gnu::optimize("Os")]] bool set_servo_command(uint8_t type, float value, bool indexed = false, uint8_t index = 0) {
         if (!std::isfinite(value)) return false;
+        if (type & POSITION_VELOCITY) {
+            // Servo.1.0: the remaining seven bits and required index carry signed milliradians/s.
+            if (!indexed || !is_angle_target_valid(value)) return false;
+            const int bits = ((type & 0x7f) << 8) | index;
+            const float velocity = (bits >= 0x4000 ? bits - 0x8000 : bits) / 1000.f;
+            if (!is_velocity_target_valid(velocity)) return false;
+            CRITICAL_SECTION({
+                if (!servo_command || servo_command->type != POSITION_VELOCITY) reset_control();
+                servo_traj_generator.reset();
+                servo_command = (ServoCommand{POSITION_VELOCITY, value, false, 0, velocity});
+                servo_reference_epoch = control_tick;
+                point_type = SetPointType::POSITION;
+                target = value;
+            })
+            return true;
+        }
         SetPointType controller_type;
         switch (type) {
             case VELOCITY_DIRECT: case VELOCITY_RAMP:
