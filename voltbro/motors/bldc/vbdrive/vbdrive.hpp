@@ -163,8 +163,22 @@ protected:
         HAL_Delay(20);
     }
 
-    [[gnu::cold]] bool write_block(unsigned start, const uint16_t* words, unsigned count) {
-        transfer(ncv::frame(0xfb)); // Enter service mode within 100 ms of power-up.
+    [[gnu::cold]] bool write_block(unsigned start, const uint16_t* words, unsigned count,
+                                   bool first_spi_enable = false) {
+        // J3 ignored the key after operational traffic, even within the 100 ms window.
+        power_cycle();
+        transfer(ncv::frame(0xfb));
+        if (!first_spi_enable) {
+            // Read CAL checksum and SPI configuration. Replies lag one frame.
+            transfer((7 << 10) | 0x201);
+            const auto cal = transfer((8 << 10) | 0x201);
+            const auto config = transfer((9 << 10) | 0x201);
+            if (cal != ((uint32_t(start == 7 ? 0x0b32 : ncv::crc_cal) << 16) | 0x240f) ||
+                config != 0x00043411 || !spi_healthy()) {
+                power_cycle();
+                return false;
+            }
+        }
         for (unsigned i = 0; i < count && spi_healthy(); ++i)
             transfer((uint32_t(words[i]) << 16) | ((start + i) << 10) | 0x101);
         if (!spi_healthy()) return false;
@@ -188,11 +202,10 @@ protected:
             return true;
         }
 
-        HAL_Delay(20);
         constexpr uint16_t spi_config[] = {ncv::crc_cal, ncv::calibration[0]};
         constexpr uint16_t pwl[] = {ncv::crc_pos1, ncv::position[0], ncv::position[1], ncv::position[2]};
         ncv::Snapshot actual;
-        if (!write_block(7, spi_config, 2) || !snapshot(actual) || actual.error ||
+        if (!write_block(7, spi_config, 2, true) || !snapshot(actual) || actual.error ||
             actual.memory(7) != ncv::crc_cal || actual.memory(8) != ncv::calibration[0]) return false;
         if (!write_block(12, pwl, 4) || !snapshot(actual) || actual.error ||
             (actual.replies[2] >> 16) != 0 || !actual.matches_profile() ||
