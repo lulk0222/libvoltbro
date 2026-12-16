@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include "temperature.hpp"
+#include "ncv_snapshot.hpp"
 #include "voltbro/utils.hpp"
 #if defined(STM32G4) || defined(STM32_G)
 #include "stm32g4xx_hal.h"
@@ -146,13 +147,32 @@ protected:
     int revolutions = 0;
     LowPassFilter speed_filter = LowPassFilter(0.1f);
 
-    bool transmit_command(uint32_t TxData) {
+    uint32_t transfer(uint32_t tx) {
         spi_cs.reset();
-        uint16_t ignored = 0;
-        const bool ok = spi_transmit_command_receive(static_cast<uint16_t>(TxData >> 16), ignored) &&
-                        spi_transmit_command_receive(static_cast<uint16_t>(TxData), ignored);
+        uint16_t hi = 0, lo = 0;
+        if (spi_transmit_command_receive(tx >> 16, hi))
+            spi_transmit_command_receive(static_cast<uint16_t>(tx), lo);
         spi_cs.set();
-        return ok;
+        return (uint32_t(hi) << 16) | lo;
+    }
+
+    [[gnu::cold]] void power_cycle() {
+        LL_GPIO_ResetOutputPin(INDUCT_EN_GPIO_Port, INDUCT_EN_Pin);
+        HAL_Delay(20);
+        LL_GPIO_SetOutputPin(INDUCT_EN_GPIO_Port, INDUCT_EN_Pin);
+        HAL_Delay(20);
+    }
+
+    [[gnu::cold]] bool write_block(unsigned start, const uint16_t* words, unsigned count) {
+        transfer(ncv::frame(0xfb)); // Enter service mode within 100 ms of power-up.
+        for (unsigned i = 0; i < count && spi_healthy(); ++i)
+            transfer((uint32_t(words[i]) << 16) | ((start + i) << 10) | 0x101);
+        if (!spi_healthy()) return false;
+        transfer((start << 10) | 0x301 | ((start + count - 1) << 1));
+        HAL_Delay(100);
+        transfer(0x381);
+        power_cycle();
+        return spi_healthy();
     }
 
     bool program() {
@@ -168,46 +188,23 @@ protected:
             return true;
         }
 
-        //#pragma region ENCODER_PROGRAMMING
-        LL_SPI_Enable(SPI3);
-
         HAL_Delay(20);
-
-        constexpr uint32_t SERV_MODE_CMD = 64318;
-        constexpr uint32_t ENABLE_SPI_CMD = 270593;
-        constexpr uint32_t WRITE_EEPROM_1_CMD = 8979;
-        constexpr uint32_t EXIT_SRV_MODE_CMD = 897;
-        constexpr uint32_t PWL_Y0_CMD = 13569;
-        constexpr uint32_t PWL_X1_CMD = 4294916353;
-        constexpr uint32_t PWL_Y1_CMD = 4294917377;
-        constexpr uint32_t WRITE_EEPROM_2_CMD = 14113;
-
-        if (!transmit_command(SERV_MODE_CMD) || !transmit_command(ENABLE_SPI_CMD) ||
-            !transmit_command(WRITE_EEPROM_1_CMD)) return false;
-
-        HAL_Delay(100);
-
-        if (!transmit_command(EXIT_SRV_MODE_CMD)) return false;
-
-        // reboot
-        LL_GPIO_ResetOutputPin(INDUCT_EN_GPIO_Port, INDUCT_EN_Pin);
-        HAL_Delay(20);
-        LL_GPIO_SetOutputPin(INDUCT_EN_GPIO_Port, INDUCT_EN_Pin);
-        HAL_Delay(20);
-
-        if (!transmit_command(SERV_MODE_CMD) || !transmit_command(PWL_Y0_CMD) ||
-            !transmit_command(PWL_X1_CMD) || !transmit_command(PWL_Y1_CMD) ||
-            !transmit_command(WRITE_EEPROM_2_CMD)) return false;
-
-        HAL_Delay(100);
-
-        if (!transmit_command(EXIT_SRV_MODE_CMD)) return false;
-
-        //#pragma endregion
+        constexpr uint16_t spi_config[] = {ncv::crc_cal, ncv::calibration[0]};
+        constexpr uint16_t pwl[] = {ncv::crc_pos1, ncv::position[0], ncv::position[1], ncv::position[2]};
+        ncv::Snapshot actual;
+        if (!write_block(7, spi_config, 2) || !snapshot(actual) || actual.error ||
+            actual.memory(7) != ncv::crc_cal || actual.memory(8) != ncv::calibration[0]) return false;
+        if (!write_block(12, pwl, 4) || !snapshot(actual) || actual.error ||
+            (actual.replies[2] >> 16) != 0 || !actual.matches_profile() ||
+            actual.memory(7) != ncv::crc_cal || actual.memory(12) != ncv::crc_pos1) return false;
 
         state.was_programmed = true;
         HAL_IMPORTANT(eeprom.write<InductiveSensor::State>(&state, state_location));
         return true;
+    }
+
+    [[gnu::cold]] bool snapshot(ncv::Snapshot& out) {
+        return out.read([this](uint32_t tx) { return transfer(tx); }) && spi_healthy();
     }
 
 public:
@@ -237,7 +234,7 @@ public:
     bool has_started() const {
         return is_started;
     }
-    bool healthy() const { return spi_healthy(); }
+    bool healthy() const { return is_started && spi_healthy(); }
 
     FORCE_INLINE int get_revolutions() {
         return revolutions;
