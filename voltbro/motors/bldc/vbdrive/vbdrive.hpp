@@ -221,7 +221,17 @@ protected:
     }
 
 public:
+    bool sample_position(uint16_t& code) {
+        // The ISR is paused. Check the position response and rolling frame counter.
+        uint32_t prev=transfer(read_pos_cmd);
+        uint32_t rx=transfer(read_pos_cmd);
+        code=rx>>16;
+        return spi_healthy() && ncv::frame(rx>>8)==rx && !(rx&0xf00) &&
+               (((rx>>12)-(prev>>12))&15)==1;
+    }
+
     [[gnu::cold]] bool read_table(ncv::Table& table) {
+        power_cycle();
         ncv::Snapshot data;
         if (!snapshot(data) || data.error || (data.replies[2] >> 16) ||
             data.memory(7)!=ncv::crc_cal || data.memory(8)!=4) return false;
@@ -411,6 +421,35 @@ protected:
     }
 
 public:
+    [[gnu::cold]] bool sweep_output(ncv::Sweep& sweep, const ncv::Table* prior,
+                                    bool (*can_continue)()) {
+        const int gear=drive_info.common.gear_ratio;
+        if ((gear!=10 && gear!=36) || !lookup_table || !is_on()) return false;
+        // Use the existing open-loop calibration excitation. 0.01 shaft degree per step.
+        const float step=TWO_PI*gear*drive_info.common.ppairs/36000.f;
+        for (int leg=0; leg<2; ++leg) {
+            for (int i=0; i<=36400; ++i) {
+                if (!can_continue() || !is_on()) return false;
+                int index=leg ? 36400-i : i;
+                set_windings_calibration(index*step);
+                for (int wait=(i==0 ? 50 : 1); wait; --wait) {
+                    HAL_Delay(1);
+                    if (!can_continue() || !is_on()) return false;
+                }
+                uint16_t code;
+                if (!update_angle() || !inductive_sensor.sample_position(code)) return false;
+                if (prior) code=prior->input(code);
+                auto motor=uint16_t(int(raw_rotor_angle*(65536.f/TWO_PI)));
+                if (!sweep.add(leg,code,motor,gear)) return false;
+                // Abort if the rotor stops following the imposed field.
+                int expected=int((int64_t(index)*65536*gear)/36000);
+                if (std::abs(sweep.rotor-expected)>4096) return false;
+            }
+            if (!sweep.complete(leg)) return false;
+        }
+        return true;
+    }
+
     VBDrive(
         float T,
         FiltersConfig&& filters_config,

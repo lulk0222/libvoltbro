@@ -68,6 +68,15 @@ struct Sweep {
         }
         return true;
     }
+    bool verified() {
+        if (!curve()) return false;
+        float low=d[0], high=d[0];
+        for (float v:d) {
+            if (v<low) low=v;
+            if (v>high) high=v;
+        }
+        return high-low<=182; // One degree peak-to-peak, independent of the zero.
+    }
     bool fit(Table& table) {
         if (!curve()) return false;
         table.identity();
