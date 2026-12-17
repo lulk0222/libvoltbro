@@ -225,10 +225,10 @@ protected:
     }
 
 public:
-    bool sample_position(uint16_t& code) {
+    bool sample_position(uint16_t& code, uint32_t (&frames)[2]) {
         // The ISR is paused. Check the position response and rolling frame counter.
-        uint32_t prev=transfer(read_pos_cmd);
-        uint32_t rx=transfer(read_pos_cmd);
+        uint32_t prev=frames[0]=transfer(read_pos_cmd);
+        uint32_t rx=frames[1]=transfer(read_pos_cmd);
         code=rx>>16;
         return spi_healthy() && ncv::frame(rx>>8)==rx && !(rx&0xf00) &&
                (((rx>>12)-(prev>>12))&15)==1;
@@ -458,10 +458,12 @@ public:
                     if (!can_continue() || !is_on()) return false;
                 }
                 uint16_t code;
-                if (!update_angle() || !inductive_sensor.sample_position(code)) return false;
+                sweep.step=index;
+                if (!update_angle()) return false;
+                sweep.sampled_motor=uint16_t(int(raw_rotor_angle*(65536.f/TWO_PI)));
+                if (!inductive_sensor.sample_position(code,sweep.frames)) return false;
                 if (prior) code=prior->input(code);
-                auto motor=uint16_t(int(raw_rotor_angle*(65536.f/TWO_PI)));
-                if (!sweep.add(leg,code,motor,gear)) return false;
+                if (!sweep.add(leg,code,sweep.sampled_motor,gear)) return false;
                 // Abort if the rotor stops following the imposed field.
                 int expected=int((int64_t(index)*65536*gear)/36000);
                 if (std::abs(sweep.rotor-expected)>4096) return false;

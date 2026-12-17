@@ -33,6 +33,10 @@ struct Sweep {
     int travel[2], rotor, shaft;
     uint16_t last_motor, last_output;
     bool started;
+    // Keep the last pair, including a rejected sample, for post-mortem inspection.
+    uint32_t frames[2];
+    int step;
+    uint16_t sampled_motor;
 
     bool add(int leg, uint16_t code, uint16_t motor, int gear) {
         if (gear!=10 && gear!=36) return false;
