@@ -27,6 +27,22 @@ struct Table {
 
 enum class Position { valid, unavailable, fault };
 
+// Native shaft codes after hardware PWL. Zero anchors both ends of the turn.
+struct Residual {
+    static constexpr unsigned knots=60;
+    static constexpr int scale=128; // 1/128 code; verified range is at most 182 codes.
+    int16_t q[knots];
+
+    float apply(uint16_t code) const {
+        const unsigned phase=code*knots;
+        const unsigned i=phase/65535;
+        if (i==knots) return code;
+        const int next=q[i+1==knots ? 0 : i+1];
+        const float fraction=(phase-i*65535)*(1.f/65535);
+        return code+(q[i]+fraction*(next-q[i]))/scale;
+    }
+};
+
 struct Sweep {
     // Both passes share the same origin. Only the relative angle is observable.
     int32_t sum[2][360];
@@ -83,6 +99,19 @@ struct Sweep {
             if (v>high) high=v;
         }
         return high-low<=182; // One degree peak-to-peak, independent of the zero.
+    }
+    bool fit_residual(Residual& out) {
+        if (!verified()) return false;
+        // Triangular average of the two directions over +/-6 degrees, including the seam.
+        float origin=0;
+        for (unsigned j=0; j<Residual::knots; ++j) {
+            float sum=0;
+            for (int i=-5; i<=5; ++i)
+                sum+=(6-std::abs(i))*d[(360+int(j)*6+i)%360];
+            if (!j) origin=sum;
+            out.q[j]=int16_t(std::round((sum-origin)*(Residual::scale/36.f)));
+        }
+        return true;
     }
     bool fit(Table& table) {
         if (!curve()) return false;

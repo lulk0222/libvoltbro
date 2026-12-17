@@ -224,6 +224,8 @@ protected:
     }
 
 public:
+    ncv::Residual residual{};
+
     ncv::Position sample_position(uint16_t& code, uint32_t (&frames)[2]) {
         // The ISR is paused. Check the position response and rolling frame counter.
         uint32_t prev=frames[0]=transfer(read_pos_cmd);
@@ -363,7 +365,7 @@ public:
             }
             raw_value = received;
 
-            float new_angle = TWO_PI * static_cast<float>(raw_value) / 65535.0f;
+            float new_angle = TWO_PI * residual.apply(raw_value) / 65535.0f;
             float diff = new_angle - current_angle;
             if (abs(diff) > PI_F) {
                 if (diff < 0) {
