@@ -236,7 +236,9 @@ public:
 
     [[gnu::cold]] bool read_table(ncv::Table& table, unsigned* legacy=nullptr) {
         power_cycle();
-        ncv::Snapshot data;
+        // After power-up the first transaction may precede the first counter value.
+        transfer(read_pos_cmd);
+        static ncv::Snapshot data; // Single service task; retain the rejected readback.
         if (legacy) *legacy=0;
         if (!snapshot(data) || data.error) return false;
         if (legacy && (data.replies[2] >> 16)==0x8000 && data.matches_profile() &&
