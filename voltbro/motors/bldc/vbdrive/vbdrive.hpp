@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 #include "temperature.hpp"
-#include "ncv_snapshot.hpp"
+#include "ncv_pwl.hpp"
 #include "voltbro/utils.hpp"
 #if defined(STM32G4) || defined(STM32_G)
 #include "stm32g4xx_hal.h"
@@ -221,6 +221,57 @@ protected:
     }
 
 public:
+    [[gnu::cold]] bool read_table(ncv::Table& table) {
+        ncv::Snapshot data;
+        if (!snapshot(data) || data.error || (data.replies[2] >> 16) ||
+            data.memory(7)!=ncv::crc_cal || data.memory(8)!=4) return false;
+        uint16_t values[28];
+        unsigned n=0;
+        for (unsigned base=12; base<=39; base+=9) {
+            unsigned size=base==39 ? 4 : 8;
+            for (unsigned i=0; i<size; ++i) values[n+i]=data.memory(base+1+i);
+            if (ncv::memory_crc(values+n,size)!=data.memory(base)) return false;
+            n+=size;
+        }
+        table.identity();
+        if (data.matches_profile()) return true;
+        for (unsigned i=0; i<14; ++i) {
+            table.y[i]=values[2*i];
+            if (i<13) table.x[i+1]=values[2*i+1];
+        }
+        table.y[14]=values[27];
+        return table.valid();
+    }
+
+    [[gnu::cold]] bool write_table(const ncv::Table& table) {
+        ncv::Table prior;
+        if (!table.valid() || !read_table(prior)) return false;
+        uint16_t values[28];
+        for (unsigned i=0; i<14; ++i) {
+            values[2*i]=table.y[i];
+            values[2*i+1]=table.x[i+1];
+        }
+        values[27]=table.y[14];
+        // Activate P1 last: the initial two-point profile ignores the remaining blocks.
+        for (int base=39; base>=12; base-=9) {
+            unsigned size=base==39 ? 4 : 8;
+            uint16_t words[9];
+            for (unsigned i=0; i<size; ++i) words[1+i]=values[(base-12)/9*8+i];
+            words[0]=ncv::memory_crc(words+1,size);
+            ncv::Snapshot data;
+            if (!snapshot(data) || data.error) return false;
+            bool same=true;
+            for (unsigned i=0; i<=size; ++i) same &= data.memory(base+i)==words[i];
+            if (same) continue;
+            if (!write_block(base,words,size+1) || !snapshot(data) || data.error) return false;
+            for (unsigned i=0; i<=size; ++i) if (data.memory(base+i)!=words[i]) return false;
+        }
+        if (!read_table(prior)) return false;
+        for (unsigned i=0; i<15; ++i)
+            if (prior.x[i]!=table.x[i] || prior.y[i]!=table.y[i]) return false;
+        return true;
+    }
+
     InductiveSensor(
         EEPROM& eeprom,
         uint16_t state_location,
