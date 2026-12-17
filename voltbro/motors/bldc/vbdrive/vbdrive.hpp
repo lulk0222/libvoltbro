@@ -230,10 +230,23 @@ public:
                (((rx>>12)-(prev>>12))&15)==1;
     }
 
-    [[gnu::cold]] bool read_table(ncv::Table& table) {
+    [[gnu::cold]] bool read_table(ncv::Table& table, unsigned* legacy=nullptr) {
         power_cycle();
         ncv::Snapshot data;
-        if (!snapshot(data) || data.error || (data.replies[2] >> 16) ||
+        if (legacy) *legacy=0;
+        if (!snapshot(data) || data.error) return false;
+        if (legacy && (data.replies[2] >> 16)==0x8000 && data.matches_profile() &&
+            data.memory(12)==0x7400 && (data.memory(7)==0x0b32 || data.memory(7)==ncv::crc_cal)) {
+            // Legacy VBDrive changed the SPI mode and endpoints but left factory CRCs.
+            for (unsigned a=21; a<=43; ++a) {
+                unsigned expected=a==21 || a==30 ? 0x20dc : a==39 ? 0x0b32 : 0;
+                if (data.memory(a)!=expected) return false;
+            }
+            *legacy=data.memory(7)==ncv::crc_cal ? 12 : 7;
+            table.identity();
+            return true;
+        }
+        if ((data.replies[2] >> 16) ||
             data.memory(7)!=ncv::crc_cal || data.memory(8)!=4) return false;
         uint16_t values[28];
         unsigned n=0;
@@ -251,6 +264,12 @@ public:
         }
         table.y[14]=values[27];
         return table.valid();
+    }
+
+    [[gnu::cold]] bool repair_crc(ncv::Table& prior, unsigned legacy) {
+        if (legacy==7 && (!write_block(7,&ncv::crc_cal,1) ||
+            !read_table(prior,&legacy))) return false;
+        return legacy==12 && write_block(12,&ncv::crc_pos1,1) && read_table(prior);
     }
 
     [[gnu::cold]] bool write_table(const ncv::Table& table) {
