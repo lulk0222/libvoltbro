@@ -86,7 +86,8 @@ struct IntervalStats {
     volatile uint32_t stream_count = 0;
     volatile uint32_t first_second = 0;
     volatile uint32_t second_second = 0;
-    volatile uint32_t min_gap_cycles = UINT32_MAX;
+    // Keep the histogram in BSS. record() seeds the minimum on the first sample.
+    volatile uint32_t min_gap_cycles = 0;
     volatile uint32_t max_gap_cycles = 0;
     volatile uint32_t fast_gaps = 0;
     volatile uint32_t slow_gaps = 0;
