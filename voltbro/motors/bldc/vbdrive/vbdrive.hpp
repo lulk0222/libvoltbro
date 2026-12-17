@@ -225,13 +225,15 @@ protected:
     }
 
 public:
-    bool sample_position(uint16_t& code, uint32_t (&frames)[2]) {
+    ncv::Position sample_position(uint16_t& code, uint32_t (&frames)[2]) {
         // The ISR is paused. Check the position response and rolling frame counter.
         uint32_t prev=frames[0]=transfer(read_pos_cmd);
         uint32_t rx=frames[1]=transfer(read_pos_cmd);
+        if (!spi_healthy() || ncv::frame(rx>>8)!=rx || (rx&0xb00) ||
+            (((rx>>12)-(prev>>12))&15)!=1) return ncv::Position::fault;
+        if (rx&0x400) return ncv::Position::unavailable;
         code=rx>>16;
-        return spi_healthy() && ncv::frame(rx>>8)==rx && !(rx&0xf00) &&
-               (((rx>>12)-(prev>>12))&15)==1;
+        return ncv::Position::valid;
     }
 
     [[gnu::cold]] bool read_table(ncv::Table& table, unsigned* legacy=nullptr) {
@@ -461,9 +463,18 @@ public:
                 }
                 uint16_t code;
                 sweep.step=index;
-                if (!update_angle()) return false;
-                sweep.sampled_motor=uint16_t(int(raw_rotor_angle*(65536.f/TWO_PI)));
-                if (!inductive_sensor.sample_position(code,sweep.frames)) return false;
+                for (int attempt=0;; ++attempt) {
+                    if (!update_angle()) return false;
+                    sweep.sampled_motor=uint16_t(int(raw_rotor_angle*(65536.f/TWO_PI)));
+                    auto result=inductive_sensor.sample_position(code,sweep.frames);
+                    if (result==ncv::Position::valid) break;
+                    if (result==ncv::Position::fault) return false;
+                    ++sweep.rejected;
+                    if (attempt==3) return false;
+                    // Hold the field and reacquire both angles after a fresh DSP cycle (216 us typical).
+                    HAL_Delay(1);
+                    if (!can_continue() || !is_on()) return false;
+                }
                 if (prior) code=prior->input(code);
                 if (!sweep.add(leg,code,sweep.sampled_motor,gear)) return false;
                 // Abort if the rotor stops following the imposed field.

@@ -25,6 +25,8 @@ struct Table {
     uint16_t output(uint16_t v) const { return interpolate(x,y,v); }
 };
 
+enum class Position { valid, unavailable, fault };
+
 struct Sweep {
     // Both passes share the same origin. Only the relative angle is observable.
     int32_t sum[2][360];
@@ -37,6 +39,7 @@ struct Sweep {
     uint32_t frames[2];
     int step;
     uint16_t sampled_motor;
+    unsigned rejected;
 
     bool add(int leg, uint16_t code, uint16_t motor, int gear) {
         if (gear!=10 && gear!=36) return false;
