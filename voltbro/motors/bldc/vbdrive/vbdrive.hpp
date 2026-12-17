@@ -140,7 +140,7 @@ protected:
 
     EEPROM& eeprom;
     bool is_started = false;
-    bool induct_comm_phase = false;
+    uint8_t poll_tick = 0;
     GpioPin spi_cs;
     float current_angle = NAN;
     float correction = 0;
@@ -159,7 +159,7 @@ protected:
     [[gnu::cold]] void power_cycle() {
         // The position ISR may have paused with CS asserted after the upper half.
         spi_cs.set();
-        induct_comm_phase = false;
+        poll_tick = 0;
         LL_GPIO_ResetOutputPin(INDUCT_EN_GPIO_Port, INDUCT_EN_Pin);
         HAL_Delay(20);
         LL_GPIO_SetOutputPin(INDUCT_EN_GPIO_Port, INDUCT_EN_Pin);
@@ -351,16 +351,19 @@ public:
     }
 
     void update(bool track = false) {
-        spi_cs.reset(); // CS low
-
-        if (!induct_comm_phase) {
-            // Upper 16 bits
-
-            uint16_t tx_upper = (uint16_t)(read_pos_cmd >> 16);
-            uint16_t received = 0;
-            if (!spi_transmit_command_receive(tx_upper, received)) {
+        // SPI3 takes 12.8 us per word. Overlap it with the next 25 us PWM period.
+        // Keep the 225 us chip-select phases and one sample every 450 us.
+        if (++poll_tick == 9) {
+            spi_cs.reset();
+            if (!spi_begin_command(read_pos_cmd >> 16)) {
                 spi_cs.set();
-                induct_comm_phase = false;
+                poll_tick = 0;
+            }
+        } else if (poll_tick == 10) {
+            uint16_t received = 0;
+            if (!spi_receive_response(received)) {
+                spi_cs.set();
+                poll_tick = 0;
                 return;
             }
             raw_value = received;
@@ -388,16 +391,9 @@ public:
             }
             current_angle = new_angle;
 
-            induct_comm_phase = true;
-        } else {
-            // Lower 16 bits
-            //uint16_t tx_lower = (uint16_t)(read_pos_cmd);
-            //uint16_t rx_lower = 0;
-            //spi_transmit_only(tx_lower);
-            //HAL_SPI_TransmitReceive(hspi, (uint8_t*)&tx_lower, (uint8_t*)&rx_lower, 1, 1000);
-
-            spi_cs.set(); // CS high
-            induct_comm_phase = false;
+        } else if (poll_tick == 18) {
+            spi_cs.set();
+            poll_tick = 0;
         }
     }
 };
@@ -563,14 +559,8 @@ public:
             }
 
             // Poll after writing PWM, including while off or charging bootstrap.
-            static uint32_t iteration = 0;
-            static uint32_t inductive_update_counter = 0;
-            // Encoder DSP period is 216 us (~4.63 kHz maximum update rate).
-            EACH_N(iteration, inductive_update_counter, 9, {
-                inductive_sensor.update(_is_on && !startup_holding);
-            })
+            inductive_sensor.update(_is_on && !startup_holding);
             if (!inductive_sensor.healthy()) stop();
-            iteration += 1;
         }
 
         // for logging

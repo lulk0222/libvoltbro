@@ -91,19 +91,27 @@ protected:
         return spi_finish_transfer();
     }
 
-    bool spi_transmit_command_receive(uint16_t command, uint16_t& response) {
+    bool spi_begin_command(uint16_t command) {
         if (!spi_prepare_transfer()) return false;
         auto* spix = spi->Instance;
 
         if (!spi_wait([&] { return !LL_SPI_IsActiveFlag_TXE(spix); })) return false;
         LL_SPI_TransmitData16(spix, command);
+        return true;
+    }
 
+    bool spi_receive_response(uint16_t& response) {
+        auto* spix = spi->Instance;
         if (!spi_wait([&] { return !LL_SPI_IsActiveFlag_RXNE(spix); })) return false;
         const uint16_t resp = LL_SPI_ReceiveData16(spix);
 
         if (!spi_finish_transfer()) return false;
         response = resp;
         return true;
+    }
+
+    bool spi_transmit_command_receive(uint16_t command, uint16_t& response) {
+        return spi_begin_command(command) && spi_receive_response(response);
     }
 
     HAL_StatusTypeDef spi_transmit_receive_buffer8(const uint8_t* tx, uint8_t* rx, size_t size) {
