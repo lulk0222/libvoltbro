@@ -16,7 +16,6 @@
 #include "../foc/foc.hpp"
 #include <voltbro/encoders/ASxxxx/AS5047P.hpp>
 #include <voltbro/devices/stspin32g4.hpp>
-#include <voltbro/math/dsp/low_pass_filter.hpp>
 #include <voltbro/eeprom/eeprom.hpp>
 #include "voltbro/generics/spi_mixin.hpp"
 
@@ -144,9 +143,9 @@ protected:
     bool induct_comm_phase = false;
     GpioPin spi_cs;
     float current_angle = NAN;
-    float current_speed = 0;
+    float correction = 0;
+    float step = 0;
     int revolutions = 0;
-    LowPassFilter speed_filter = LowPassFilter(0.1f);
 
     uint32_t transfer(uint32_t tx) {
         spi_cs.reset();
@@ -342,18 +341,14 @@ public:
     }
 
     FORCE_INLINE float get_angle() {
-        return current_angle;
-    }
-
-    FORCE_INLINE float get_speed() {
-        return current_speed;
+        return current_angle + correction;
     }
 
     FORCE_INLINE encoder_data get_raw_value() {
         return raw_value;
     }
 
-    void update() {
+    void update(bool track = false) {
         spi_cs.reset(); // CS low
 
         if (!induct_comm_phase) {
@@ -367,7 +362,6 @@ public:
                 return;
             }
             raw_value = received;
-            //HAL_SPI_TransmitReceive(hspi, (uint8_t*)&tx_upper, (uint8_t*)&raw_value, 1, 1000);
 
             float new_angle = TWO_PI * static_cast<float>(raw_value) / 65535.0f;
             float diff = new_angle - current_angle;
@@ -381,11 +375,15 @@ public:
                     diff -= TWO_PI;
                 }
             }
-            /*
-            if (!is_close(dt, 0, 1e-8)) {
-                current_speed = speed_filter(current_speed, diff / dt);
+            // Alpha-beta tracker, double pole 0.85 per fresh 450 us sample.
+            // Keep the turn count raw; capture and discontinuities seed both states.
+            if (track && std::abs(diff) < 0.01f) {
+                const float error = diff - (correction + step);
+                correction = -0.7225f * error;
+                step += 0.0225f * error;
+            } else {
+                correction = step = 0;
             }
-            */
             current_angle = new_angle;
 
             induct_comm_phase = true;
@@ -567,7 +565,7 @@ public:
             static uint32_t inductive_update_counter = 0;
             // Encoder DSP period is 216 us (~4.63 kHz maximum update rate).
             EACH_N(iteration, inductive_update_counter, 9, {
-                inductive_sensor.update();
+                inductive_sensor.update(_is_on && !startup_holding);
             })
             if (!inductive_sensor.healthy()) stop();
             iteration += 1;
