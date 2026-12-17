@@ -141,6 +141,7 @@ protected:
 
     EEPROM& eeprom;
     bool is_started = false;
+    bool induct_comm_phase = false;
     GpioPin spi_cs;
     float current_angle = NAN;
     float current_speed = 0;
@@ -157,6 +158,9 @@ protected:
     }
 
     [[gnu::cold]] void power_cycle() {
+        // The position ISR may have paused with CS asserted after the upper half.
+        spi_cs.set();
+        induct_comm_phase = false;
         LL_GPIO_ResetOutputPin(INDUCT_EN_GPIO_Port, INDUCT_EN_Pin);
         HAL_Delay(20);
         LL_GPIO_SetOutputPin(INDUCT_EN_GPIO_Port, INDUCT_EN_Pin);
@@ -346,8 +350,6 @@ public:
     }
 
     void update() {
-        static bool induct_comm_phase = 0;
-
         spi_cs.reset(); // CS low
 
         if (!induct_comm_phase) {
